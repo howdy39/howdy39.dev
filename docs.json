@@ -52,6 +52,7 @@
           {
             "group": "Blog › 2026/12",
             "pages": [
+              "ja/blog/2026-12-20-note-saas-api-key-mfa",
               "ja/blog/2026-12-09-note-saas-credential-revocation-guide"
             ]
           },
@@ -731,6 +732,7 @@
           {
             "group": "Blog › 2026/12",
             "pages": [
+              "en/blog/2026-12-20-note-saas-api-key-mfa",
               "en/blog/2026-12-09-note-saas-credential-revocation-guide"
             ]
           },
