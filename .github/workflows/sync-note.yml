@@ -1,0 +1,108 @@
+name: Sync note articles
+
+on:
+  schedule:
+    # Run daily at 22:00 JST (13:00 UTC)
+    - cron: "0 13 * * *"
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "Generate changes and run validation without pushing a branch or opening a PR"
+        type: boolean
+        required: false
+        default: false
+
+concurrency:
+  group: sync-note
+  cancel-in-progress: false
+
+# Deny all permissions by default; grant least privilege at the job level.
+permissions: {}
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    # Restricted to the `main` branch via GitHub Environment protection rules.
+    environment: note-sync
+    permissions:
+      contents: write
+      pull-requests: write
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version-file: .node-version
+          cache: npm
+
+      - name: Check for new note articles (fast pre-check)
+        id: check
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: node scripts/sync-note.mjs --check-only
+
+      - name: Generate blog updates via Gemini API
+        if: steps.check.outputs.has_new == 'true'
+        env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          GEMINI_MODEL: gemini-helium
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          node scripts/sync-note.mjs \
+            --summary-out "$RUNNER_TEMP/sync-summary.json" \
+            --body-out "$RUNNER_TEMP/pr-body.md"
+
+      - name: Install dependencies
+        if: steps.check.outputs.has_new == 'true'
+        run: npm ci
+
+      - name: Validate Mintlify build
+        if: steps.check.outputs.has_new == 'true'
+        run: npm run validate
+
+      - name: Check broken links
+        if: steps.check.outputs.has_new == 'true'
+        run: npm run broken-links
+
+      - name: Preview changes (dry run)
+        if: steps.check.outputs.has_new == 'true' && inputs.dry_run == true
+        run: |
+          git status --short
+          git diff --stat
+          {
+            echo "## Dry Run Summary"
+            echo ""
+            cat "$RUNNER_TEMP/pr-body.md"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Create branch and pull request
+        if: steps.check.outputs.has_new == 'true' && inputs.dry_run != true
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SUMMARY_FILE: ${{ runner.temp }}/sync-summary.json
+          BODY_FILE: ${{ runner.temp }}/pr-body.md
+        run: |
+          BRANCH=$(node -e 'const s = JSON.parse(require("fs").readFileSync(process.env.SUMMARY_FILE, "utf8")); console.log(s.branchName);')
+          COMMIT_MSG=$(node -e 'const s = JSON.parse(require("fs").readFileSync(process.env.SUMMARY_FILE, "utf8")); console.log(s.commitMessage);')
+          PR_TITLE=$(node -e 'const s = JSON.parse(require("fs").readFileSync(process.env.SUMMARY_FILE, "utf8")); console.log(s.prTitle);')
+
+          # Avoid collision if a branch with the same date already exists on origin.
+          if [ -n "$(git ls-remote --heads origin "$BRANCH")" ]; then
+            BRANCH="${BRANCH}-${GITHUB_RUN_ID}"
+          fi
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          git checkout -b "$BRANCH"
+          git add docs.json ja/blog en/blog ja/index.mdx en/index.mdx
+          git commit -m "$COMMIT_MSG"
+          git push -u origin "$BRANCH"
+
+          PR_URL=$(gh pr create --base main --head "$BRANCH" --title "$PR_TITLE" --body-file "$BODY_FILE")
+          echo "Created PR: $PR_URL"
+          echo "Created PR: $PR_URL" >> "$GITHUB_STEP_SUMMARY"
