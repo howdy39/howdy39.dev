@@ -6,13 +6,12 @@
  * Design:
  * - Zero external npm dependencies (uses Node.js 22 built-in fetch).
  * - Deterministic file updates (MDX frontmatter, docs.json, blog/index.mdx, home index.mdx).
- * - Calls the Gemini API (structured JSON output) ONLY when unpublished articles exist,
- *   solely for generating slugs, Japanese/English descriptions, English titles, keywords,
- *   and selecting tags from the allowlist defined in AGENTS.md.
+ * - Calls Vertex AI Gemini API (structured JSON output) ONLY when unpublished articles exist,
+ *   authenticated via short-lived OIDC access token (no static API keys).
  *
  * Usage:
  *   node scripts/sync-note.mjs --check-only
- *   GEMINI_API_KEY=... node scripts/sync-note.mjs [--summary-out path] [--body-out path]
+ *   GCP_PROJECT_ID=... GCP_ACCESS_TOKEN=... node scripts/sync-note.mjs [--summary-out path] [--body-out path]
  */
 
 import fs from "node:fs";
@@ -24,6 +23,7 @@ const NOTE_DETAIL_URL = (key) => `https://note.com/api/v3/notes/${key}`;
 const CANONICAL_NOTE_URL = (key) => `https://note.com/${NOTE_CREATOR}/n/${key}`;
 
 const DEFAULT_GEMINI_MODEL = "gemini-helium";
+const DEFAULT_GCP_LOCATION = "global";
 
 // Exact allowlist and translations defined in AGENTS.md.
 const TAG_TRANSLATIONS = Object.freeze({
@@ -260,15 +260,24 @@ async function fetchNoteDetail(article) {
 }
 
 /**
- * Call Gemini API with structured JSON output to generate metadata for one note article.
+ * Call Vertex AI Gemini API with structured JSON output to generate metadata for one note article.
+ * Uses a short-lived Bearer access token minted via GitHub Actions OIDC (Workload Identity Federation).
  */
 async function generateArticleMetadata(detail) {
-  const apiKey = process.env.GEMINI_API_KEY;
-  if (!apiKey) {
-    throw new Error("GEMINI_API_KEY environment variable is required.");
+  const accessToken = process.env.GCP_ACCESS_TOKEN;
+  const projectId = process.env.GCP_PROJECT_ID;
+  if (!accessToken || !projectId) {
+    throw new Error(
+      "GCP_ACCESS_TOKEN and GCP_PROJECT_ID environment variables are required."
+    );
   }
+  const location = process.env.GCP_LOCATION || DEFAULT_GCP_LOCATION;
   const model = process.env.GEMINI_MODEL || DEFAULT_GEMINI_MODEL;
-  const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`;
+  const host =
+    location === "global"
+      ? "aiplatform.googleapis.com"
+      : `${location}-aiplatform.googleapis.com`;
+  const endpoint = `https://${host}/v1/projects/${encodeURIComponent(projectId)}/locations/${encodeURIComponent(location)}/publishers/google/models/${encodeURIComponent(model)}:generateContent`;
 
   const systemInstruction = `あなたは個人サイト howdy39.dev の著者（中野達也 / howdy39）本人として、note 記事のメタデータ（紹介文・英訳・キーワード・タグ・英語スラッグ）を作成するアシスタントです。
 
@@ -331,7 +340,7 @@ ${truncatedBody}`;
   };
 
   const payload = {
-    system_instruction: { parts: [{ text: systemInstruction }] },
+    systemInstruction: { parts: [{ text: systemInstruction }] },
     contents: [{ role: "user", parts: [{ text: userPrompt }] }],
     generationConfig: {
       temperature: 0.2,
@@ -344,7 +353,7 @@ ${truncatedBody}`;
     method: "POST",
     headers: {
       "Content-Type": "application/json",
-      "x-goog-api-key": apiKey,
+      Authorization: `Bearer ${accessToken}`,
     },
     body: JSON.stringify(payload),
   });

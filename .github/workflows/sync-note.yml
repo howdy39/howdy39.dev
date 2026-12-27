@@ -28,6 +28,7 @@ jobs:
     permissions:
       contents: write
       pull-requests: write
+      id-token: write
 
     steps:
       - name: Checkout repository
@@ -45,10 +46,22 @@ jobs:
           GITHUB_TOKEN: ${{ github.token }}
         run: node scripts/sync-note.mjs --check-only
 
-      - name: Generate blog updates via Gemini API
+      - name: Authenticate to Google Cloud via OIDC
+        id: auth
+        if: steps.check.outputs.has_new == 'true'
+        uses: google-github-actions/auth@v2
+        with:
+          workload_identity_provider: ${{ vars.GCP_WORKLOAD_IDENTITY_PROVIDER }}
+          service_account: ${{ vars.GCP_SERVICE_ACCOUNT }}
+          token_format: access_token
+          access_token_scopes: https://www.googleapis.com/auth/cloud-platform
+
+      - name: Generate blog updates via Vertex AI
         if: steps.check.outputs.has_new == 'true'
         env:
-          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          GCP_ACCESS_TOKEN: ${{ steps.auth.outputs.access_token }}
+          GCP_PROJECT_ID: ${{ vars.GCP_PROJECT_ID }}
+          GCP_LOCATION: global
           GEMINI_MODEL: gemini-helium
           GITHUB_TOKEN: ${{ github.token }}
         run: |
