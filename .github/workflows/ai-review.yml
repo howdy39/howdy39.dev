@@ -1,0 +1,142 @@
+name: AI Auto Review
+
+on:
+  workflow_run:
+    workflows: ["CI"]
+    types: [completed]
+  workflow_dispatch:
+    inputs:
+      pr_number:
+        description: "Pull request number to review"
+        type: string
+        required: true
+      dry_run:
+        description: "Run review and print summary without approving, labeling, or merging"
+        type: boolean
+        required: false
+        default: true
+      ignore_author:
+        description: "Allow dry-run testing on PRs not authored by howdy39-dev-bot[bot] (only valid with dry_run=true)"
+        type: boolean
+        required: false
+        default: false
+
+concurrency:
+  group: ai-review-${{ github.event.workflow_run.id || github.run_id }}
+  cancel-in-progress: false
+
+# Deny all permissions by default; grant least privilege at the job level.
+permissions: {}
+
+jobs:
+  review:
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (github.event.workflow_run.event == 'pull_request' &&
+       github.event.workflow_run.conclusion == 'success')
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    # Always runs on `main` (trusted default branch code); never checks out PR code.
+    environment: note-sync
+    permissions:
+      contents: write
+      pull-requests: write
+      id-token: write
+
+    steps:
+      - name: Checkout trusted main branch
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version-file: .node-version
+
+      - name: Resolve target pull request number
+        id: target
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_PR_NUMBER: ${{ inputs.pr_number }}
+          WORKFLOW_RUN_PR: ${{ github.event.workflow_run.pull_requests[0].number }}
+          WORKFLOW_RUN_HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+        run: |
+          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+            PR_NUMBER="$INPUT_PR_NUMBER"
+          elif [ -n "$WORKFLOW_RUN_PR" ]; then
+            PR_NUMBER="$WORKFLOW_RUN_PR"
+          else
+            # Fallback: look up open PR matching head_sha via GitHub API
+            PR_NUMBER=$(gh pr list --state open --json number,headRefOid --jq ".[] | select(.headRefOid == \"$WORKFLOW_RUN_HEAD_SHA\") | .number" | head -n 1)
+          fi
+
+          if [ -z "$PR_NUMBER" ]; then
+            echo "No target pull request found. Skipping."
+            echo "pr_number=" >> "$GITHUB_OUTPUT"
+          else
+            echo "Target PR: #$PR_NUMBER"
+            echo "pr_number=$PR_NUMBER" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Run deterministic guardrails pre-check
+        id: guardrails
+        if: steps.target.outputs.pr_number != ''
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ steps.target.outputs.pr_number }}
+          DRY_RUN: ${{ inputs.dry_run }}
+          IGNORE_AUTHOR: ${{ inputs.ignore_author }}
+          ALLOWED_PR_AUTHOR: howdy39-dev-bot[bot]
+        run: |
+          ARGS=(--pr "$PR_NUMBER" --check-only)
+          if [ "$DRY_RUN" = "true" ]; then
+            ARGS+=(--dry-run)
+            if [ "$IGNORE_AUTHOR" = "true" ]; then
+              ARGS+=(--ignore-author)
+            fi
+          fi
+          node scripts/ai-review-pr.mjs "${ARGS[@]}"
+
+      - name: Authenticate to Google Cloud via OIDC
+        id: auth
+        if: steps.guardrails.outputs.eligible == 'true'
+        uses: google-github-actions/auth@v2
+        with:
+          workload_identity_provider: ${{ vars.GCP_WORKLOAD_IDENTITY_PROVIDER }}
+          service_account: ${{ vars.GCP_SERVICE_ACCOUNT }}
+          token_format: access_token
+          access_token_scopes: https://www.googleapis.com/auth/cloud-platform
+
+      - name: Run independent AI review via Vertex AI (gemini-4-neon)
+        id: ai_review
+        if: steps.guardrails.outputs.eligible == 'true'
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          GCP_ACCESS_TOKEN: ${{ steps.auth.outputs.access_token }}
+          GCP_PROJECT_ID: ${{ vars.GCP_PROJECT_ID }}
+          GCP_LOCATION: global
+          GEMINI_MODEL: gemini-4-neon
+          PR_NUMBER: ${{ steps.target.outputs.pr_number }}
+          DRY_RUN: ${{ inputs.dry_run }}
+          IGNORE_AUTHOR: ${{ inputs.ignore_author }}
+          ALLOWED_PR_AUTHOR: howdy39-dev-bot[bot]
+        run: |
+          ARGS=(--pr "$PR_NUMBER")
+          if [ "$DRY_RUN" = "true" ]; then
+            ARGS+=(--dry-run)
+            if [ "$IGNORE_AUTHOR" = "true" ]; then
+              ARGS+=(--ignore-author)
+            fi
+          fi
+          node scripts/ai-review-pr.mjs "${ARGS[@]}"
+
+      - name: Enable auto-merge on approved PR
+        if: steps.ai_review.outputs.decision == 'approve' && inputs.dry_run != true
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ steps.target.outputs.pr_number }}
+        run: |
+          # Use --auto when checks (e.g. Mintlify) are still pending; fall back to direct merge if already clean.
+          gh pr merge "$PR_NUMBER" --auto --merge || gh pr merge "$PR_NUMBER" --merge
