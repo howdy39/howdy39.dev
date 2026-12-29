@@ -1,4 +1,4 @@
-name: Sync note articles
+name: Sync blog articles
 
 on:
   schedule:
@@ -13,7 +13,7 @@ on:
         default: false
 
 concurrency:
-  group: sync-note
+  group: sync-blog
   cancel-in-progress: false
 
 # Deny all permissions by default; grant least privilege at the job level.
@@ -42,11 +42,11 @@ jobs:
           node-version-file: .node-version
           cache: npm
 
-      - name: Check for new note articles (fast pre-check)
+      - name: Check for new note / Zenn articles (fast pre-check)
         id: check
         env:
           GITHUB_TOKEN: ${{ github.token }}
-        run: node scripts/sync-note.mjs --check-only
+        run: node scripts/sync-blog.mjs --check-only
 
       - name: Authenticate to Google Cloud via OIDC
         id: auth
@@ -67,7 +67,7 @@ jobs:
           GEMINI_MODEL: gemini-helium
           GITHUB_TOKEN: ${{ github.token }}
         run: |
-          node scripts/sync-note.mjs \
+          node scripts/sync-blog.mjs \
             --summary-out "$RUNNER_TEMP/sync-summary.json" \
             --body-out "$RUNNER_TEMP/pr-body.md"
 

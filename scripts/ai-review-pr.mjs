@@ -32,7 +32,7 @@ const ALLOWED_EXACT_FILES = new Set([
 ]);
 
 const ALLOWED_BLOG_POST_RE =
-  /^(ja|en)\/blog\/\d{4}-\d{2}-\d{2}-note-[a-z0-9-]+\.mdx$/;
+  /^(ja|en)\/blog\/\d{4}-\d{2}-\d{2}-(note|zenn)-[a-z0-9-]+\.mdx$/;
 
 const ALLOWED_JA_TAGS = [
   "AI",
@@ -290,48 +290,74 @@ async function submitPrReview(repo, prNumber, commitId, event, body) {
   });
 }
 
-function htmlToPlainText(html) {
-  if (!html) return "";
-  return html
-    .replace(/<script[\s\S]*?<\/script>/gi, " ")
-    .replace(/<style[\s\S]*?<\/style>/gi, " ")
-    .replace(/<(br|\/p|\/div|\/h[1-6]|\/li|\/blockquote|\/figure)[^>]*>/gi, "\n")
-    .replace(/<[^>]+>/g, " ")
+function decodeHtmlEntities(str) {
+  return str
     .replace(/&nbsp;/g, " ")
     .replace(/&amp;/g, "&")
     .replace(/&lt;/g, "<")
     .replace(/&gt;/g, ">")
     .replace(/&quot;/g, '"')
-    .replace(/&#39;/g, "'")
+    .replace(/&#39;/g, "'");
+}
+
+function htmlToPlainText(html) {
+  if (!html) return "";
+  return decodeHtmlEntities(
+    html
+      .replace(/<script[\s\S]*?<\/script>/gi, " ")
+      .replace(/<style[\s\S]*?<\/style>/gi, " ")
+      .replace(/<(br|\/p|\/div|\/h[1-6]|\/li|\/blockquote|\/figure)[^>]*>/gi, "\n")
+      .replace(/<[^>]+>/g, " ")
+  )
     .replace(/[ \t]+/g, " ")
     .replace(/\n{3,}/g, "\n\n")
     .trim();
 }
 
+async function fetchOgImage(pageUrl) {
+  const res = await fetch(pageUrl, {
+    headers: {
+      "User-Agent": "howdy39.dev-ai-review/1.0",
+      Accept: "text/html,application/xhtml+xml",
+    },
+  });
+  if (!res.ok) return "";
+  const html = await res.text();
+  const m1 = html.match(/<meta[^>]+property=["']og:image["'][^>]+content=["']([^"']+)["']/i);
+  if (m1) return decodeHtmlEntities(m1[1]);
+  const m2 = html.match(/<meta[^>]+content=["']([^"']+)["'][^>]+property=["']og:image["']/i);
+  if (m2) return decodeHtmlEntities(m2[1]);
+  return "";
+}
+
 /**
- * Fetch the real note.com source articles referenced in added blog MDX files
+ * Fetch the real note.com / Zenn source articles referenced in added blog MDX files
  * so the reviewer model can verify facts and catch hallucinations.
  */
-async function fetchReferencedNoteArticles(files) {
-  const keys = new Set();
-  const re = /https:\/\/note\.com\/howdy39\/n\/([a-zA-Z0-9]+)/g;
+async function fetchReferencedSourceArticles(files) {
+  const noteKeys = new Set();
+  const zennSlugs = new Set();
+  const noteRe = /https:\/\/note\.com\/howdy39\/n\/([a-zA-Z0-9]+)/g;
+  const zennRe = /https:\/\/zenn\.dev\/howdy39\/articles\/([a-zA-Z0-9_-]+)/g;
+
   for (const file of files) {
     if (file.filename.startsWith("ja/blog/") && file.filename !== "ja/blog/index.mdx") {
-      for (const match of (file.patch || "").matchAll(re)) {
-        keys.add(match[1]);
-      }
+      const patch = file.patch || "";
+      for (const match of patch.matchAll(noteRe)) noteKeys.add(match[1]);
+      for (const match of patch.matchAll(zennRe)) zennSlugs.add(match[1]);
     }
   }
 
   const articles = [];
-  for (const key of keys) {
+  for (const key of noteKeys) {
+    const url = `https://note.com/howdy39/n/${key}`;
     try {
       const detail = await fetchJson(`https://note.com/api/v3/notes/${key}`);
       const d = detail?.data;
       if (d) {
         articles.push({
-          key,
-          url: `https://note.com/howdy39/n/${key}`,
+          source: "note",
+          url,
           title: d.name || "",
           publishAt: d.publish_at || "",
           eyecatch: d.eyecatch || "",
@@ -339,13 +365,33 @@ async function fetchReferencedNoteArticles(files) {
         });
       }
     } catch (err) {
-      articles.push({
-        key,
-        url: `https://note.com/howdy39/n/${key}`,
-        fetchError: String(err.message || err),
-      });
+      articles.push({ source: "note", url, fetchError: String(err.message || err) });
     }
   }
+
+  for (const slug of zennSlugs) {
+    const url = `https://zenn.dev/howdy39/articles/${slug}`;
+    try {
+      const [detail, eyecatch] = await Promise.all([
+        fetchJson(`https://zenn.dev/api/articles/${encodeURIComponent(slug)}`),
+        fetchOgImage(url),
+      ]);
+      const a = detail?.article;
+      if (a) {
+        articles.push({
+          source: "Zenn",
+          url,
+          title: a.title || "",
+          publishAt: a.published_at || "",
+          eyecatch,
+          bodyText: htmlToPlainText(a.body_html || "").slice(0, 15000),
+        });
+      }
+    } catch (err) {
+      articles.push({ source: "Zenn", url, fetchError: String(err.message || err) });
+    }
+  }
+
   return articles;
 }
 
@@ -367,14 +413,14 @@ async function runVertexAiReview(pr, files, sourceArticles) {
   const endpoint = `https://${host}/v1/projects/${encodeURIComponent(projectId)}/locations/${encodeURIComponent(location)}/publishers/google/models/${encodeURIComponent(model)}:generateContent`;
 
   const systemInstruction = `あなたは個人サイト howdy39.dev（Mintlify 製）の厳格かつ公正な PR レビュアーです。
-自動生成された note 記事追加 PR の差分と、実際の note.com 元記事本文を突き合わせ、自動承認（Approve & Auto-merge）して問題ないかを審査します。
+自動生成された note / Zenn 記事追加 PR の差分と、実際の元記事本文を突き合わせ、自動承認（Approve & Auto-merge）して問題ないかを審査します。
 
 審査基準（すべて問題ない場合のみ approve: true にする）:
 1. 事実整合性: 日英の description に、元記事本文に書いていない感想・推測・誇張・事実の捏造が混ざっていないこと。
 2. 日本語 description: 著者自身の紹介口調（です・ます調、主語省略）で、おおよそ 150〜200 字（許容幅 120〜240 字）に収まっていること。
 3. 英語翻訳の品質: 英題と英語 description が自然で明確な誤訳・意味の取り違えがなく、一人称文体になっていること。
 4. タグ妥当性: 許可一覧（${ALLOWED_JA_TAGS.join(" / ")}）のタグだけが使われており、記事内容と合っていること。もし「タグ未設定で人間判断が必要」または「明らかに不適切なタグ」がある場合は approve: false にすること。
-5. メタデータ・構造整合性: URL・公開日（JST）・OGP 画像 URL が元記事と一致し、日英の個別 .mdx / docs.json / blog/index.mdx（先頭 2 件 fetchPriority="high"、先頭 4 件 loading="lazy" なし、5 件目以降 loading="lazy"）/ ホーム 4 件が整合していること。
+5. メタデータ・構造整合性: 掲載元（note / Zenn）、URL・公開日（JST）・OGP 画像 URL が元記事と一致し、日英の個別 .mdx / docs.json / blog/index.mdx（先頭 2 件 fetchPriority="high"、先頭 4 件 loading="lazy" なし、5 件目以降 loading="lazy"）/ ホーム 4 件が整合していること。
 
 注意:
 - スタイル上の些細な好み（「こう表現するともっと良いかも」程度）だけで approve: false にしないこと。明確な誤り・捏造・ルール違反・人間判断が必要な曖昧さがある場合のみ approve: false にする。
@@ -392,11 +438,11 @@ async function runVertexAiReview(pr, files, sourceArticles) {
       ? sourceArticles
           .map((a) =>
             a.fetchError
-              ? `- URL: ${a.url} (取得失敗: ${a.fetchError})`
-              : `- URL: ${a.url}\n- タイトル: ${a.title}\n- 公開日: ${a.publishAt}\n- OGP画像: ${a.eyecatch}\n- 本文:\n${a.bodyText}`
+              ? `- 掲載元: ${a.source}\n- URL: ${a.url} (取得失敗: ${a.fetchError})`
+              : `- 掲載元: ${a.source}\n- URL: ${a.url}\n- タイトル: ${a.title}\n- 公開日: ${a.publishAt}\n- OGP画像: ${a.eyecatch}\n- 本文:\n${a.bodyText}`
           )
           .join("\n\n---\n\n")
-      : "（参照された note 記事が見つかりませんでした）";
+      : "（参照された元記事が見つかりませんでした）";
 
   const userPrompt = `以下の PR を審査し、JSON で結果を返してください。
 
@@ -406,7 +452,7 @@ async function runVertexAiReview(pr, files, sourceArticles) {
 - 本文:
 ${pr.body || "(なし)"}
 
-## 元記事（note.com API から実取得）
+## 元記事（note / Zenn API から実取得）
 ${sourcesText}
 
 ## PR の変更差分
@@ -571,8 +617,8 @@ async function main() {
     return;
   }
 
-  console.log("Fetching referenced source note.com articles...");
-  const sourceArticles = await fetchReferencedNoteArticles(files);
+  console.log("Fetching referenced source note / Zenn articles...");
+  const sourceArticles = await fetchReferencedSourceArticles(files);
   console.log(`Loaded ${sourceArticles.length} source article(s).`);
 
   console.log(`Running independent review via Vertex AI (${process.env.GEMINI_MODEL || DEFAULT_GEMINI_MODEL})...`);
