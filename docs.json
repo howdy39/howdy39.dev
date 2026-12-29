@@ -49,6 +49,7 @@
           "ja/books",
           "ja/videos",
           "ja/apps",
+          "ja/oss",
           "ja/mcp",
           {
             "group": "Blog › 2026/12",
@@ -731,6 +732,7 @@
           "en/books",
           "en/videos",
           "en/apps",
+          "en/oss",
           "en/mcp",
           {
             "group": "Blog › 2026/12",
