@@ -138,5 +138,12 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           PR_NUMBER: ${{ steps.target.outputs.pr_number }}
         run: |
+          HEAD_REF=$(gh pr view "$PR_NUMBER" --json headRefName --jq .headRefName)
           # Use --auto when checks (e.g. Mintlify) are still pending; fall back to direct merge if already clean.
-          gh pr merge "$PR_NUMBER" --auto --merge || gh pr merge "$PR_NUMBER" --merge
+          if gh pr merge "$PR_NUMBER" --auto --merge; then
+            echo "Enabled auto-merge for PR #$PR_NUMBER."
+          else
+            gh pr merge "$PR_NUMBER" --merge
+            # Delete remote head branch via API (works even with persist-credentials: false).
+            gh api -X DELETE "repos/${GITHUB_REPOSITORY}/git/refs/heads/${HEAD_REF}" || true
+          fi
