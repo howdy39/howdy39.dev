@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 
 /**
- * Syncs newly published note.com articles for @howdy39 into howdy39.dev (Mintlify).
+ * Syncs newly published note.com and Zenn articles for @howdy39 into howdy39.dev (Mintlify).
  *
  * Design:
  * - Zero external npm dependencies (uses Node.js 22 built-in fetch).
@@ -10,17 +10,22 @@
  *   authenticated via short-lived OIDC access token (no static API keys).
  *
  * Usage:
- *   node scripts/sync-note.mjs --check-only
- *   GCP_PROJECT_ID=... GCP_ACCESS_TOKEN=... node scripts/sync-note.mjs [--summary-out path] [--body-out path]
+ *   node scripts/sync-blog.mjs --check-only
+ *   GCP_PROJECT_ID=... GCP_ACCESS_TOKEN=... node scripts/sync-blog.mjs [--summary-out path] [--body-out path]
  */
 
 import fs from "node:fs";
 import path from "node:path";
 
-const NOTE_CREATOR = "howdy39";
-const NOTE_LIST_URL = `https://note.com/api/v2/creators/${NOTE_CREATOR}/contents?kind=note&page=1`;
+const USERNAME = "howdy39";
+const NOTE_LIST_URL = `https://note.com/api/v2/creators/${USERNAME}/contents?kind=note&page=1`;
 const NOTE_DETAIL_URL = (key) => `https://note.com/api/v3/notes/${key}`;
-const CANONICAL_NOTE_URL = (key) => `https://note.com/${NOTE_CREATOR}/n/${key}`;
+const CANONICAL_NOTE_URL = (key) => `https://note.com/${USERNAME}/n/${key}`;
+
+const ZENN_LIST_URL = `https://zenn.dev/api/articles?username=${USERNAME}&order=latest`;
+const ZENN_DETAIL_URL = (slug) => `https://zenn.dev/api/articles/${encodeURIComponent(slug)}`;
+const CANONICAL_ZENN_URL = (slug) => `https://zenn.dev/${USERNAME}/articles/${slug}`;
+const ZENN_CHECK_LIMIT = 10;
 
 const DEFAULT_GEMINI_MODEL = "gemini-helium";
 const DEFAULT_GCP_LOCATION = "global";
@@ -79,7 +84,7 @@ async function fetchJson(url, options = {}) {
   const res = await fetch(url, {
     ...options,
     headers: {
-      "User-Agent": "howdy39.dev-sync-note/1.0",
+      "User-Agent": "howdy39.dev-sync-blog/1.0",
       Accept: "application/json",
       ...options.headers,
     },
@@ -89,6 +94,19 @@ async function fetchJson(url, options = {}) {
     throw new Error(`HTTP ${res.status} from ${url}: ${text.slice(0, 500)}`);
   }
   return res.json();
+}
+
+async function fetchText(url) {
+  const res = await fetch(url, {
+    headers: {
+      "User-Agent": "howdy39.dev-sync-blog/1.0",
+      Accept: "text/html,application/xhtml+xml",
+    },
+  });
+  if (!res.ok) {
+    throw new Error(`HTTP ${res.status} from ${url}`);
+  }
+  return res.text();
 }
 
 /**
@@ -116,22 +134,28 @@ function toJstDateParts(isoString) {
   };
 }
 
-/**
- * Convert note HTML body into plain text for LLM summarization.
- */
-function htmlToPlainText(html) {
-  if (!html) return "";
-  return html
-    .replace(/<script[\s\S]*?<\/script>/gi, " ")
-    .replace(/<style[\s\S]*?<\/style>/gi, " ")
-    .replace(/<(br|\/p|\/div|\/h[1-6]|\/li|\/blockquote|\/figure)[^>]*>/gi, "\n")
-    .replace(/<[^>]+>/g, " ")
+function decodeHtmlEntities(str) {
+  return str
     .replace(/&nbsp;/g, " ")
     .replace(/&amp;/g, "&")
     .replace(/&lt;/g, "<")
     .replace(/&gt;/g, ">")
     .replace(/&quot;/g, '"')
-    .replace(/&#39;/g, "'")
+    .replace(/&#39;/g, "'");
+}
+
+/**
+ * Convert HTML body into plain text for LLM summarization.
+ */
+function htmlToPlainText(html) {
+  if (!html) return "";
+  return decodeHtmlEntities(
+    html
+      .replace(/<script[\s\S]*?<\/script>/gi, " ")
+      .replace(/<style[\s\S]*?<\/style>/gi, " ")
+      .replace(/<(br|\/p|\/div|\/h[1-6]|\/li|\/blockquote|\/figure)[^>]*>/gi, "\n")
+      .replace(/<[^>]+>/g, " ")
+  )
     .replace(/[ \t]+/g, " ")
     .replace(/\n{3,}/g, "\n\n")
     .trim();
@@ -156,16 +180,23 @@ function sanitizeSlug(rawSlug, fallbackKey) {
     .replace(/^-+|-+$/g, "")
     .slice(0, 50)
     .replace(/-+$/g, "");
-  return cleaned || fallbackKey;
+  return cleaned || sanitizeSlugFallback(fallbackKey);
+}
+
+function sanitizeSlugFallback(key) {
+  return String(key || "post")
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, "-")
+    .replace(/^-+|-+$/g, "") || "post";
 }
 
 /**
- * Collect note URLs already listed in ja/blog/index.mdx.
+ * Collect note and Zenn URLs already listed in ja/blog/index.mdx.
  */
 function getExistingBlogUrls() {
   const content = fs.readFileSync(PATHS.jaBlogIndex, "utf8");
   const urls = new Set();
-  const re = /href="(https:\/\/note\.com\/howdy39\/n\/[a-zA-Z0-9]+)"/g;
+  const re = /href="(https:\/\/(?:note\.com\/howdy39\/n\/[a-zA-Z0-9]+|zenn\.dev\/howdy39\/articles\/[a-zA-Z0-9_-]+))"/g;
   for (const match of content.matchAll(re)) {
     urls.add(match[1]);
   }
@@ -173,9 +204,9 @@ function getExistingBlogUrls() {
 }
 
 /**
- * Collect note URLs referenced in currently open Pull Requests to avoid duplicate PRs.
+ * Collect note and Zenn URLs referenced in currently open Pull Requests to avoid duplicate PRs.
  */
-async function getOpenPrNoteUrls() {
+async function getOpenPrBlogUrls() {
   const token = process.env.GITHUB_TOKEN;
   const repo = process.env.GITHUB_REPOSITORY;
   if (!token || !repo) {
@@ -191,7 +222,7 @@ async function getOpenPrNoteUrls() {
     }
   );
   const urls = new Set();
-  const re = /https:\/\/note\.com\/howdy39\/n\/[a-zA-Z0-9]+/g;
+  const re = /https:\/\/(?:note\.com\/howdy39\/n\/[a-zA-Z0-9]+|zenn\.dev\/howdy39\/articles\/[a-zA-Z0-9_-]+)/g;
   for (const pr of prs) {
     const text = `${pr.title || ""}\n${pr.body || ""}`;
     for (const match of text.matchAll(re)) {
@@ -201,66 +232,132 @@ async function getOpenPrNoteUrls() {
   return urls;
 }
 
-/**
- * Fetch latest published note articles and return only those not yet on the site or in open PRs.
- * Note: note's v2 endpoint places pinned articles first, so we always sort by publishAt.
- */
-async function findNewNoteArticles() {
+async function fetchNoteCandidates() {
   const listData = await fetchJson(NOTE_LIST_URL);
   const contents = listData?.data?.contents;
   if (!Array.isArray(contents)) {
     throw new Error("Unexpected note v2 API response: missing data.contents");
   }
-
-  const existingUrls = getExistingBlogUrls();
-  const openPrUrls = await getOpenPrNoteUrls();
-
-  const candidates = contents
+  return contents
     .filter((item) => item && item.status === "published" && item.key)
     .map((item) => ({
-      key: item.key,
+      source: "note",
+      sourceLabel: "note",
+      id: item.key,
       url: CANONICAL_NOTE_URL(item.key),
       title: String(item.name || "").trim(),
       publishAt: item.publishAt,
       eyecatch: item.eyecatch || "",
-    }))
-    .filter((item) => !existingUrls.has(item.url) && !openPrUrls.has(item.url));
+    }));
+}
 
-  // Deduplicate by key and sort oldest -> newest so inserting at the top preserves newest-first order.
-  const deduped = [...new Map(candidates.map((c) => [c.key, c])).values()];
+async function fetchZennCandidates() {
+  const listData = await fetchJson(ZENN_LIST_URL);
+  const articles = listData?.articles;
+  if (!Array.isArray(articles)) {
+    throw new Error("Unexpected Zenn API response: missing articles");
+  }
+  return articles
+    .slice(0, ZENN_CHECK_LIMIT)
+    .filter((item) => item && item.slug && item.published_at)
+    .map((item) => ({
+      source: "zenn",
+      sourceLabel: "Zenn",
+      id: item.slug,
+      url: CANONICAL_ZENN_URL(item.slug),
+      title: String(item.title || "").trim(),
+      publishAt: item.published_at,
+      eyecatch: "",
+    }));
+}
+
+/**
+ * Fetch latest published note & Zenn articles and return only those not yet on the site or in open PRs.
+ * Always sorted by publishAt ascending so inserting in order preserves newest-first ordering.
+ */
+async function findNewBlogArticles() {
+  const [noteCandidates, zennCandidates] = await Promise.all([
+    fetchNoteCandidates(),
+    fetchZennCandidates(),
+  ]);
+
+  const existingUrls = getExistingBlogUrls();
+  const openPrUrls = await getOpenPrBlogUrls();
+
+  const combined = [...noteCandidates, ...zennCandidates].filter(
+    (item) => !existingUrls.has(item.url) && !openPrUrls.has(item.url)
+  );
+
+  // Deduplicate by canonical URL and sort oldest -> newest.
+  const deduped = [...new Map(combined.map((c) => [c.url, c])).values()];
   deduped.sort((a, b) => new Date(a.publishAt) - new Date(b.publishAt));
   return deduped;
 }
 
-async function fetchNoteDetail(article) {
-  const detailData = await fetchJson(NOTE_DETAIL_URL(article.key));
-  const data = detailData?.data;
-  if (!data) {
-    throw new Error(`Unexpected note v3 API response for ${article.key}`);
-  }
-  const publishAt = data.publish_at || article.publishAt;
-  const dateParts = toJstDateParts(publishAt);
-  const title = String(data.name || article.title).trim();
-  const eyecatch = data.eyecatch || article.eyecatch || "";
-  const bodyText = htmlToPlainText(data.body || "");
-  const hashtags = (data.hashtag_notes || [])
-    .map((h) => h?.hashtag?.name)
-    .filter(Boolean);
+async function fetchOgImage(pageUrl) {
+  const html = await fetchText(pageUrl);
+  const m1 = html.match(/<meta[^>]+property=["']og:image["'][^>]+content=["']([^"']+)["']/i);
+  if (m1) return decodeHtmlEntities(m1[1]);
+  const m2 = html.match(/<meta[^>]+content=["']([^"']+)["'][^>]+property=["']og:image["']/i);
+  if (m2) return decodeHtmlEntities(m2[1]);
+  throw new Error(`Could not find og:image on ${pageUrl}`);
+}
 
-  return {
-    key: article.key,
-    url: CANONICAL_NOTE_URL(article.key),
-    title,
-    publishAt,
-    date: dateParts,
-    eyecatch,
-    bodyText,
-    hashtags,
-  };
+async function fetchArticleDetail(article) {
+  if (article.source === "note") {
+    const detailData = await fetchJson(NOTE_DETAIL_URL(article.id));
+    const data = detailData?.data;
+    if (!data) {
+      throw new Error(`Unexpected note v3 API response for ${article.id}`);
+    }
+    const publishAt = data.publish_at || article.publishAt;
+    return {
+      source: "note",
+      sourceLabel: "note",
+      id: article.id,
+      url: article.url,
+      title: String(data.name || article.title).trim(),
+      publishAt,
+      date: toJstDateParts(publishAt),
+      eyecatch: data.eyecatch || article.eyecatch || "",
+      bodyText: htmlToPlainText(data.body || ""),
+      hashtags: (data.hashtag_notes || [])
+        .map((h) => h?.hashtag?.name)
+        .filter(Boolean),
+    };
+  }
+
+  if (article.source === "zenn") {
+    const [detailData, ogImage] = await Promise.all([
+      fetchJson(ZENN_DETAIL_URL(article.id)),
+      fetchOgImage(article.url),
+    ]);
+    const data = detailData?.article;
+    if (!data) {
+      throw new Error(`Unexpected Zenn detail API response for ${article.id}`);
+    }
+    const publishAt = data.published_at || article.publishAt;
+    return {
+      source: "zenn",
+      sourceLabel: "Zenn",
+      id: article.id,
+      url: article.url,
+      title: String(data.title || article.title).trim(),
+      publishAt,
+      date: toJstDateParts(publishAt),
+      eyecatch: ogImage,
+      bodyText: htmlToPlainText(data.body_html || ""),
+      hashtags: (data.topics || [])
+        .map((t) => t?.display_name || t?.name)
+        .filter(Boolean),
+    };
+  }
+
+  throw new Error(`Unsupported article source: ${article.source}`);
 }
 
 /**
- * Call Vertex AI Gemini API with structured JSON output to generate metadata for one note article.
+ * Call Vertex AI Gemini API with structured JSON output to generate metadata for one article.
  * Uses a short-lived Bearer access token minted via GitHub Actions OIDC (Workload Identity Federation).
  */
 async function generateArticleMetadata(detail) {
@@ -279,7 +376,7 @@ async function generateArticleMetadata(detail) {
       : `${location}-aiplatform.googleapis.com`;
   const endpoint = `https://${host}/v1/projects/${encodeURIComponent(projectId)}/locations/${encodeURIComponent(location)}/publishers/google/models/${encodeURIComponent(model)}:generateContent`;
 
-  const systemInstruction = `あなたは個人サイト howdy39.dev の著者（中野達也 / howdy39）本人として、note 記事のメタデータ（紹介文・英訳・キーワード・タグ・英語スラッグ）を作成するアシスタントです。
+  const systemInstruction = `あなたは個人サイト howdy39.dev の著者（中野達也 / howdy39）本人として、note / Zenn 記事のメタデータ（紹介文・英訳・キーワード・タグ・英語スラッグ）を作成するアシスタントです。
 
 厳守ルール:
 1. jaDescription:
@@ -287,7 +384,7 @@ async function generateArticleMetadata(detail) {
    - 文字数は 150〜200 字程度。
    - 記事本文に書かれていない感想・推測・事実は一切足さない。
 2. enTitle:
-   - 記事タイトルを自然な英語に翻訳する。固有名詞（Claude, Slack, Notion, SaaS, MFA, Admina, STORES 等）はそのまま保つ。
+   - 記事タイトルを自然な英語に翻訳する。固有名詞（Claude, Slack, Notion, SaaS, MFA, Admina, STORES, Antigravity, GAS, Vertex AI 等）はそのまま保つ。
 3. enDescription:
    - jaDescription と同じ内容を、著者一人称（I write about ... / I explain ... 等）の自然な英語で書く。記事にない感想や事実は足さない。
 4. jaKeywords / enKeywords:
@@ -297,17 +394,18 @@ async function generateArticleMetadata(detail) {
    - 許可一覧: ${ALLOWED_JA_TAGS.join(" / ")}
    - 一覧にないタグは絶対に作らない。どれも合わない場合は空配列 [] にし、reviewNotes に相談事項を書く。
 6. slug:
-   - ファイル名用の短い英語ケバブケース（3〜5 語程度、小文字英数字とハイフンのみ。例: claude-projects-slack-notion）。
+   - ファイル名用の短い英語ケバブケース（3〜5 語程度、小文字英数字とハイフンのみ。例: antigravity-browser-saas-check）。
 7. reviewNotes:
    - タグ未設定の理由や、英訳で判断に迷った箇所があれば簡潔に日本語で書く。特になければ空文字 "" にする。`;
 
   const truncatedBody = detail.bodyText.slice(0, 20000);
-  const userPrompt = `以下の note 記事からメタデータを JSON で生成してください。
+  const userPrompt = `以下の ${detail.sourceLabel} 記事からメタデータを JSON で生成してください。
 
+掲載元: ${detail.sourceLabel}
 タイトル: ${detail.title}
 公開日: ${detail.date.slash}
 URL: ${detail.url}
-ハッシュタグ: ${detail.hashtags.join(", ") || "なし"}
+トピック / ハッシュタグ: ${detail.hashtags.join(", ") || "なし"}
 
 本文:
 ${truncatedBody}`;
@@ -365,13 +463,15 @@ ${truncatedBody}`;
 
   if (!rawText) {
     throw new Error(
-      `Gemini API returned an empty response: ${JSON.stringify(result).slice(0, 500)}`
+      `Vertex AI returned an empty response: ${JSON.stringify(result).slice(0, 500)}`
     );
   }
 
   const parsed = JSON.parse(rawText);
 
-  const jaTags = [...new Set((parsed.jaTags || []).filter((t) => Object.hasOwn(TAG_TRANSLATIONS, t)))];
+  const jaTags = [
+    ...new Set((parsed.jaTags || []).filter((t) => Object.hasOwn(TAG_TRANSLATIONS, t))),
+  ];
   const enTags = jaTags.map((t) => TAG_TRANSLATIONS[t]);
 
   const cleanList = (arr) =>
@@ -379,7 +479,7 @@ ${truncatedBody}`;
 
   return {
     model,
-    slug: sanitizeSlug(parsed.slug, detail.key),
+    slug: sanitizeSlug(parsed.slug, detail.id),
     jaDescription: String(parsed.jaDescription || "").trim().replace(/\s+/g, " "),
     jaKeywords: cleanList(parsed.jaKeywords),
     enTitle: String(parsed.enTitle || detail.title).trim(),
@@ -391,7 +491,7 @@ ${truncatedBody}`;
   };
 }
 
-function buildMdxFrontmatter({ title, description, keywords, url }) {
+function buildMdxFrontmatter({ title, description, keywords, url, tag }) {
   const kwList = keywords.map((k) => JSON.stringify(k)).join(", ");
   return [
     "---",
@@ -399,20 +499,20 @@ function buildMdxFrontmatter({ title, description, keywords, url }) {
     `description: ${JSON.stringify(description)}`,
     `keywords: [${kwList}]`,
     `url: ${JSON.stringify(url)}`,
-    'tag: "note"',
+    `tag: ${JSON.stringify(tag)}`,
     "---",
     "",
   ].join("\n");
 }
 
-function resolveUniqueFileBase(dateHyphen, slug) {
-  let candidate = `${dateHyphen}-note-${slug}`;
+function resolveUniqueFileBase(dateHyphen, source, slug) {
+  let candidate = `${dateHyphen}-${source}-${slug}`;
   let suffix = 2;
   while (
     fs.existsSync(path.join(PATHS.jaBlogDir, `${candidate}.mdx`)) ||
     fs.existsSync(path.join(PATHS.enBlogDir, `${candidate}.mdx`))
   ) {
-    candidate = `${dateHyphen}-note-${slug}-${suffix}`;
+    candidate = `${dateHyphen}-${source}-${slug}-${suffix}`;
     suffix += 1;
   }
   return candidate;
@@ -444,7 +544,6 @@ function updateDocsJsonForLanguage(docs, lang, yearMonth, fileBase) {
 
   const newGroup = { group: groupName, pages: [pagePath] };
 
-  // Find insertion position among "Blog › YYYY/MM" groups (newest month first).
   let insertIdx = -1;
   for (let i = 0; i < langConfig.pages.length; i += 1) {
     const entry = langConfig.pages[i];
@@ -469,7 +568,7 @@ function updateDocsJsonForLanguage(docs, lang, yearMonth, fileBase) {
   }
 }
 
-function buildUpdateBlock({ dateSlash, tags, url, eyecatch, title }) {
+function buildUpdateBlock({ dateSlash, tags, url, eyecatch, title, sourceLabel }) {
   const tagsAttr =
     tags.length > 0 ? ` tags={[${tags.map((t) => JSON.stringify(t)).join(", ")}]}` : "";
   const safeTitle = escapeJsxText(title);
@@ -481,7 +580,7 @@ function buildUpdateBlock({ dateSlash, tags, url, eyecatch, title }) {
     `      <div className="flex items-start justify-between gap-3 p-4">`,
     `        <div className="min-w-0">`,
     `          <div className="font-semibold text-base text-gray-800 dark:text-white">${safeTitle}</div>`,
-    `          <div className="mt-1 text-gray-500 dark:text-gray-400">note</div>`,
+    `          <div className="mt-1 text-gray-500 dark:text-gray-400">${sourceLabel}</div>`,
     `        </div>`,
     `        <span aria-hidden="true" className="text-gray-400 dark:text-gray-500 group-hover:text-primary dark:group-hover:text-primary-light">↗</span>`,
     `      </div>`,
@@ -560,11 +659,10 @@ function updateBlogIndexFile(filePath, newBlocks) {
   const body = content.slice(firstUpdateIdx);
   const existingBlocks = body.match(/<Update\b[\s\S]*?<\/Update>/g) || [];
 
-  // Insert each new block at the first existing block whose date is <= new block's date.
   const merged = [...existingBlocks];
   for (const newBlock of newBlocks) {
     const newLabel = extractUpdateLabel(newBlock);
-    let idx = merged.findIndex((b) => extractUpdateLabel(b) <= newLabel);
+    const idx = merged.findIndex((b) => extractUpdateLabel(b) <= newLabel);
     if (idx === -1) {
       merged.push(newBlock);
     } else {
@@ -609,14 +707,11 @@ function updateHomeRecentPosts(filePath, headingText, top4Cards) {
 }
 
 function buildPrBody(addedEntries, model) {
-  const lines = [
-    "## 追加した記事",
-    "",
-  ];
+  const lines = ["## 追加した記事", ""];
   for (const item of addedEntries) {
     const tagText =
       item.meta.jaTags.length > 0 ? item.meta.jaTags.join(", ") : "（タグ未設定）";
-    lines.push(`- **${item.detail.title}**`);
+    lines.push(`- **${item.detail.title}**（${item.detail.sourceLabel}）`);
     lines.push(`  - 公開日: ${item.detail.date.slash}`);
     lines.push(`  - URL: ${item.detail.url}`);
     lines.push(`  - 英題: ${item.meta.enTitle}`);
@@ -627,7 +722,9 @@ function buildPrBody(addedEntries, model) {
   const notes = [];
   for (const item of addedEntries) {
     if (item.meta.jaTags.length === 0) {
-      notes.push(`- **タグ未設定**: 「${item.detail.title}」は既存タグ一覧に合うものがなかったためタグなしで追加しました。適切なタグがあれば教えてください。`);
+      notes.push(
+        `- **タグ未設定**: 「${item.detail.title}」は既存タグ一覧に合うものがなかったためタグなしで追加しました。適切なタグがあれば教えてください。`
+      );
     }
     if (item.meta.reviewNotes) {
       notes.push(`- **${item.detail.title}**: ${item.meta.reviewNotes}`);
@@ -649,7 +746,7 @@ function buildPrBody(addedEntries, model) {
     "- `npm run broken-links` 通過済み",
     "",
     "---",
-    `🤖 Generated by GitHub Actions (\`sync-note.yml\` / model: \`${model}\`)`
+    `🤖 Generated by GitHub Actions (\`sync-blog.yml\` / model: \`${model}\`)`
   );
 
   return `${lines.join("\n")}\n`;
@@ -658,11 +755,11 @@ function buildPrBody(addedEntries, model) {
 async function main() {
   const opts = parseArgs(process.argv.slice(2));
 
-  console.log(`Checking latest note articles for @${NOTE_CREATOR}...`);
-  const newArticles = await findNewNoteArticles();
+  console.log(`Checking latest note & Zenn articles for @${USERNAME}...`);
+  const newArticles = await findNewBlogArticles();
 
   if (newArticles.length === 0) {
-    console.log("No new note articles to sync.");
+    console.log("No new blog articles to sync.");
     if (process.env.GITHUB_OUTPUT) {
       fs.appendFileSync(process.env.GITHUB_OUTPUT, "has_new=false\n", "utf8");
     }
@@ -671,7 +768,9 @@ async function main() {
 
   console.log(`Found ${newArticles.length} new article(s):`);
   for (const a of newArticles) {
-    console.log(`  - [${toJstDateParts(a.publishAt).slash}] ${a.title} (${a.url})`);
+    console.log(
+      `  - [${toJstDateParts(a.publishAt).slash}] (${a.sourceLabel}) ${a.title} (${a.url})`
+    );
   }
 
   if (opts.checkOnly) {
@@ -687,13 +786,15 @@ async function main() {
   const addedEntries = [];
 
   for (const article of newArticles) {
-    console.log(`Fetching detail for ${article.key}...`);
-    const detail = await fetchNoteDetail(article);
+    console.log(`Fetching detail for ${article.sourceLabel}:${article.id}...`);
+    const detail = await fetchArticleDetail(article);
 
-    console.log(`Generating metadata via Gemini (${process.env.GEMINI_MODEL || DEFAULT_GEMINI_MODEL})...`);
+    console.log(
+      `Generating metadata via Vertex AI (${process.env.GEMINI_MODEL || DEFAULT_GEMINI_MODEL})...`
+    );
     const meta = await generateArticleMetadata(detail);
 
-    const fileBase = resolveUniqueFileBase(detail.date.hyphen, meta.slug);
+    const fileBase = resolveUniqueFileBase(detail.date.hyphen, detail.source, meta.slug);
 
     // 1. Write ja/blog/<fileBase>.mdx and en/blog/<fileBase>.mdx
     fs.writeFileSync(
@@ -703,6 +804,7 @@ async function main() {
         description: meta.jaDescription,
         keywords: meta.jaKeywords,
         url: detail.url,
+        tag: detail.sourceLabel,
       }),
       "utf8"
     );
@@ -714,6 +816,7 @@ async function main() {
         description: meta.enDescription,
         keywords: meta.enKeywords,
         url: detail.url,
+        tag: detail.sourceLabel,
       }),
       "utf8"
     );
@@ -730,6 +833,7 @@ async function main() {
         url: detail.url,
         eyecatch: detail.eyecatch,
         title: detail.title,
+        sourceLabel: detail.sourceLabel,
       })
     );
     enNewBlocks.push(
@@ -739,6 +843,7 @@ async function main() {
         url: detail.url,
         eyecatch: detail.eyecatch,
         title: meta.enTitle,
+        sourceLabel: detail.sourceLabel,
       })
     );
 
@@ -758,15 +863,18 @@ async function main() {
   // Build PR metadata (sorted newest first for display)
   const newestFirst = [...addedEntries].reverse();
   const latestDate = newestFirst[0].detail.date.hyphen;
-  const branchName = `feat/add-note-${latestDate}`;
+  const branchName =
+    newestFirst.length === 1
+      ? `feat/add-${newestFirst[0].detail.source}-${latestDate}`
+      : `feat/add-blog-${latestDate}`;
   const prTitle =
     newestFirst.length === 1
-      ? `feat(blog): note記事「${newestFirst[0].detail.title}」を追加`
-      : `feat(blog): note記事 ${newestFirst.length} 件を追加（${latestDate}）`;
+      ? `feat(blog): ${newestFirst[0].detail.sourceLabel}記事「${newestFirst[0].detail.title}」を追加`
+      : `feat(blog): ブログ記事 ${newestFirst.length} 件を追加（${latestDate}）`;
   const commitMessage =
     newestFirst.length === 1
-      ? `feat(blog): add note article (${newestFirst[0].meta.slug})`
-      : `feat(blog): add ${newestFirst.length} note articles (${latestDate})`;
+      ? `feat(blog): add ${newestFirst[0].detail.source} article (${newestFirst[0].meta.slug})`
+      : `feat(blog): add ${newestFirst.length} blog articles (${latestDate})`;
 
   const modelUsed = newestFirst[0].meta.model;
   const prBody = buildPrBody(newestFirst, modelUsed);
@@ -778,7 +886,8 @@ async function main() {
     commitMessage,
     model: modelUsed,
     articles: newestFirst.map((e) => ({
-      key: e.detail.key,
+      source: e.detail.source,
+      id: e.detail.id,
       url: e.detail.url,
       date: e.detail.date.slash,
       title: e.detail.title,
