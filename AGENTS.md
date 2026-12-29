@@ -19,8 +19,8 @@ Mintlify で作った個人サイト（自己紹介・Blog・Speaking）。`howd
 
 ## 構成
 
-- `ja/` が既定の言語。`en/` は、Home・Blog・Speaking・Books・Videos・MCP を英訳している（Blog と Speaking は、日本語版と同じ作りで、タイトルとタグを英訳）。
-- `docs.json` の `navigation.languages` に、言語ごとのページを並べている。タブは使わず、サイドバーに Home / Blog / Speaking / Books / Videos / MCP の6項目だけを出す。
+- `ja/` が既定の言語。`en/` は、Home・Blog・Speaking・Books・Videos・Apps・MCP を英訳している（Blog と Speaking は、日本語版と同じ作りで、タイトルとタグを英訳）。
+- `docs.json` の `navigation.languages` に、言語ごとのページを並べている。タブは使わず、サイドバーに Home / Blog / Speaking / Books / Videos / Apps / MCP の7項目だけを出す。
 - ページは `ja/` `en/` の下に置く。内部リンクは `/ja/...` のようにパス付きで書く。
 
 ## Blog の記事の追加
@@ -154,6 +154,10 @@ Mintlify はこのサイトの特徴を「AI-native」と呼んでいる。ペ�
 
 `ja/videos.mdx` と `en/videos.mdx`（サイドバーの「Videos」）に、YouTube に出演した動画を、サムネイル付きのカードで、新しい順に載せている。サムネイルは `https://i.ytimg.com/vi/<動画ID>/maxresdefault.jpg`（1280×720）で、`width`・`height` と `loading="lazy"` を付けている。リンクは `https://www.youtube.com/watch?v=<動画ID>` だけにして、`&t=` や `&pp=` などの追跡用のパラメータは付けない。
 カードの2行目はチャンネル名、3行目は公開日（日本時間）と再生時間。動画のタイトル・チャンネル・公開日・長さは、`https://www.youtube.com/oembed?url=…&format=json` や、動画のページの `og:title`・`uploadDate` で調べられる。動画が増えたら、カードを足す（日本語版と英語版の両方。英語版はタイトルを英訳する）。
+
+## Apps（自作 Web アプリ）のページ
+
+`ja/apps.mdx` と `en/apps.mdx`（サイドバーの「Apps」）に、個人で制作・公開している Web アプリを、OGP 画像（1200×630）付きのカードで、新しい順に載せている。カード本体はアプリへのリンク、下部フッターに公開日と制作記事（note など）へのリンクを置く。アプリが増えたら、カードを足す（日本語版と英語版の両方）。先頭2件の画像は `fetchPriority="high"`、5件目以降は `loading="lazy"` を付ける。
 
 ## SEO（OGP 画像・構造化データ）
 
