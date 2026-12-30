@@ -21,6 +21,7 @@ import fs from "node:fs";
 const DEFAULT_GEMINI_MODEL = "gemini-4-neon";
 const DEFAULT_GCP_LOCATION = "global";
 const DEFAULT_ALLOWED_AUTHOR = "howdy39-dev-bot[bot]";
+const DEFAULT_OWNER_AUTHOR = "howdy39";
 const HUMAN_REVIEW_LABEL = "needs-human-review";
 
 const ALLOWED_EXACT_FILES = new Set([
@@ -158,18 +159,24 @@ function isAllowedBlogPath(filename) {
 
 /**
  * Guardrail 1: Deterministic policy check before any LLM call.
+ *
+ * Modes:
+ * - "bot_automerge": PR authored by howdy39-dev-bot[bot] (strict blog allowlist; can Approve + Auto-merge).
+ * - "owner_comment": PR authored by repository owner (howdy39) from the same repo (comment-only review; NEVER approves or merges).
  */
 function evaluateGuardrails(pr, files, repo, opts) {
   const allowedAuthor = process.env.ALLOWED_PR_AUTHOR || DEFAULT_ALLOWED_AUTHOR;
+  const ownerAuthor = process.env.OWNER_PR_AUTHOR || DEFAULT_OWNER_AUTHOR;
   const author = pr.user?.login || "";
   const isBotAuthor = author === allowedAuthor;
+  const isOwnerAuthor = author === ownerAuthor;
 
   if (!opts.dryRun) {
     if (pr.state !== "open") {
-      return { eligible: false, escalate: false, reason: `PR is not open (state=${pr.state}).` };
+      return { eligible: false, escalate: false, mode: "skip", reason: `PR is not open (state=${pr.state}).` };
     }
     if (pr.draft) {
-      return { eligible: false, escalate: false, reason: "PR is a draft." };
+      return { eligible: false, escalate: false, mode: "skip", reason: "PR is a draft." };
     }
   }
 
@@ -177,6 +184,7 @@ function evaluateGuardrails(pr, files, repo, opts) {
     return {
       eligible: false,
       escalate: isBotAuthor,
+      mode: "skip",
       reason: `Base branch is "${pr.base?.ref}", not "main".`,
     };
   }
@@ -185,7 +193,21 @@ function evaluateGuardrails(pr, files, repo, opts) {
     return {
       eligible: false,
       escalate: false,
+      mode: "skip",
       reason: `PR originates from a fork (${pr.head?.repo?.full_name || "unknown"}). Human review required.`,
+    };
+  }
+
+  // Owner PRs (same repo, not fork): comment-only review, never auto-approve/auto-merge.
+  if (isOwnerAuthor && !opts.ignoreAuthor) {
+    if (files.length === 0) {
+      return { eligible: false, escalate: false, mode: "skip", reason: "No changed files to review." };
+    }
+    return {
+      eligible: true,
+      escalate: false,
+      mode: "owner_comment",
+      reason: `Owner PR by "${author}" eligible for comment-only AI review.`,
     };
   }
 
@@ -193,7 +215,8 @@ function evaluateGuardrails(pr, files, repo, opts) {
     return {
       eligible: false,
       escalate: false,
-      reason: `PR author "${author}" is not the automated bot ("${allowedAuthor}"). Skipping auto-review.`,
+      mode: "skip",
+      reason: `PR author "${author}" is neither bot ("${allowedAuthor}") nor owner ("${ownerAuthor}"). Skipping.`,
     };
   }
 
@@ -224,12 +247,32 @@ function evaluateGuardrails(pr, files, repo, opts) {
     return {
       eligible: false,
       escalate: isBotAuthor,
+      mode: "bot_automerge",
       reason: violations.join(" / "),
       violations,
     };
   }
 
-  return { eligible: true, escalate: false, reason: "All deterministic guardrails passed." };
+  return {
+    eligible: true,
+    escalate: false,
+    mode: "bot_automerge",
+    reason: "All deterministic guardrails passed.",
+  };
+}
+
+async function hasAlreadyReviewedCommit(repo, prNumber, commitSha) {
+  const reviews = await fetchJson(
+    `https://api.github.com/repos/${repo}/pulls/${prNumber}/reviews?per_page=100`,
+    { headers: githubHeaders() }
+  );
+  return reviews.some(
+    (r) =>
+      r.commit_id === commitSha &&
+      r.user?.login === "github-actions[bot]" &&
+      typeof r.body === "string" &&
+      r.body.includes("ai-review.yml")
+  );
 }
 
 async function ensureHumanReviewLabel(repo) {
@@ -568,6 +611,183 @@ function formatReviewMarkdown(review, opts) {
   return lines.join("\n");
 }
 
+/**
+ * Comment-only AI code & content review for owner PRs via Vertex AI (default: gemini-4-neon).
+ * NEVER approves or merges — provides actionable feedback grounded in AGENTS.md and security best practices.
+ */
+async function runOwnerPrReview(pr, files) {
+  const accessToken = process.env.GCP_ACCESS_TOKEN;
+  const projectId = process.env.GCP_PROJECT_ID;
+  if (!accessToken || !projectId) {
+    throw new Error("GCP_ACCESS_TOKEN and GCP_PROJECT_ID environment variables are required.");
+  }
+  const location = process.env.GCP_LOCATION || DEFAULT_GCP_LOCATION;
+  const model = process.env.GEMINI_MODEL || DEFAULT_GEMINI_MODEL;
+  const host =
+    location === "global"
+      ? "aiplatform.googleapis.com"
+      : `${location}-aiplatform.googleapis.com`;
+  const endpoint = `https://${host}/v1/projects/${encodeURIComponent(projectId)}/locations/${encodeURIComponent(location)}/publishers/google/models/${encodeURIComponent(model)}:generateContent`;
+
+  let agentsGuide = "";
+  try {
+    agentsGuide = fs.readFileSync("AGENTS.md", "utf8").slice(0, 12000);
+  } catch {
+    agentsGuide = "";
+  }
+
+  const systemInstruction = `あなたは個人サイト howdy39.dev（Mintlify 製・Public リポジトリ）のシニアエンジニア兼レビュアーです。
+リポジトリオーナー（howdy39）が作成した PR の差分をレビューし、コメント専用の簡潔で実用的なフィードバックを日本語で返します。
+
+レビュー観点:
+1. バグ・エッジケース・壊れた構文（JSON/YAML/MDX/JS）
+2. セキュリティ（Public リポジトリ前提: 秘密情報漏洩、最小権限、GitHub Actions インジェクション・Pwn Request リスク等）
+3. AGENTS.md の規約との整合性（日英ページの対応漏れ、docs.json 整合性、OGP・画像属性 width/height/loading/fetchPriority、タグ表記ゆれ等）
+4. 保守性・読みやすさ
+
+方針:
+- 細かい好みの押し付けや過剰な指摘は避け、本当に価値のある指摘だけを挙げる。
+- 問題が見当たらなければ findings は空配列 [] にして、簡潔に LGTM 相当の所感を summary に書く。`;
+
+  let budget = 60000;
+  const diffParts = [];
+  for (const f of files.slice(0, 40)) {
+    const patch = (f.patch || "(binary or patch omitted)").slice(0, 10000);
+    const section = `### ${f.filename} (${f.status}, +${f.additions}/-${f.deletions})\n\`\`\`diff\n${patch}\n\`\`\``;
+    if (budget - section.length < 0 && diffParts.length > 0) {
+      diffParts.push("（差分が大きいため残りのファイルは省略しました）");
+      break;
+    }
+    diffParts.push(section);
+    budget -= section.length;
+  }
+
+  const userPrompt = `以下の PR をレビューし、JSON で結果を返してください。
+
+## PR 情報
+- 番号: #${pr.number}
+- タイトル: ${pr.title}
+- 本文:
+${pr.body || "(なし)"}
+
+## リポジトリ規約（AGENTS.md 抜粋）
+${agentsGuide || "(なし)"}
+
+## PR の変更差分（計 ${files.length} ファイル）
+${diffParts.join("\n\n")}`;
+
+  const responseSchema = {
+    type: "OBJECT",
+    properties: {
+      summary: { type: "STRING" },
+      findings: {
+        type: "ARRAY",
+        items: {
+          type: "OBJECT",
+          properties: {
+            severity: { type: "STRING", enum: ["high", "medium", "low", "nit"] },
+            file: { type: "STRING" },
+            detail: { type: "STRING" },
+            suggestion: { type: "STRING" },
+          },
+          required: ["severity", "file", "detail", "suggestion"],
+        },
+      },
+      goodPoints: {
+        type: "ARRAY",
+        items: { type: "STRING" },
+      },
+    },
+    required: ["summary", "findings", "goodPoints"],
+  };
+
+  const result = await fetchJson(endpoint, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      Authorization: `Bearer ${accessToken}`,
+    },
+    body: JSON.stringify({
+      systemInstruction: { parts: [{ text: systemInstruction }] },
+      contents: [{ role: "user", parts: [{ text: userPrompt }] }],
+      generationConfig: {
+        temperature: 0.2,
+        responseMimeType: "application/json",
+        responseSchema,
+      },
+    }),
+  });
+
+  const rawText = result?.candidates?.[0]?.content?.parts
+    ?.map((p) => p.text || "")
+    .join("")
+    .trim();
+
+  if (!rawText) {
+    throw new Error(
+      `Vertex AI returned an empty owner review response: ${JSON.stringify(result).slice(0, 500)}`
+    );
+  }
+
+  const parsed = JSON.parse(rawText);
+  return {
+    model,
+    summary: String(parsed.summary || "").trim(),
+    findings: Array.isArray(parsed.findings) ? parsed.findings : [],
+    goodPoints: (Array.isArray(parsed.goodPoints) ? parsed.goodPoints : [])
+      .map((s) => String(s).trim())
+      .filter(Boolean),
+  };
+}
+
+function formatOwnerReviewMarkdown(review, opts) {
+  const severityBadge = {
+    high: "🔴 High",
+    medium: "🟠 Medium",
+    low: "🟡 Low",
+    nit: "⚪ Nit",
+  };
+
+  const lines = [
+    `## 🔍 AI コードレビュー（コメント専用・自動マージなし）${opts.dryRun ? " [DRY RUN]" : ""}`,
+    "",
+    review.summary,
+  ];
+
+  if (review.findings.length > 0) {
+    lines.push(
+      "",
+      "### 指摘・確認ポイント",
+      "",
+      "| 重要度 | 対象ファイル | 内容 | 改善案 |",
+      "| --- | --- | --- | --- |"
+    );
+    for (const f of review.findings) {
+      const sev = severityBadge[f.severity] || f.severity;
+      const safeFile = String(f.file || "").replace(/\|/g, "\\|");
+      const safeDetail = String(f.detail || "").replace(/\|/g, "\\|").replace(/\n/g, " ");
+      const safeSuggestion = String(f.suggestion || "").replace(/\|/g, "\\|").replace(/\n/g, " ");
+      lines.push(`| ${sev} | \`${safeFile}\` | ${safeDetail} | ${safeSuggestion} |`);
+    }
+  } else {
+    lines.push("", "✅ 特に懸念点や修正必須の指摘はありませんでした。");
+  }
+
+  if (review.goodPoints.length > 0) {
+    lines.push("", "### 良い点", "");
+    for (const g of review.goodPoints) {
+      lines.push(`- ${g}`);
+    }
+  }
+
+  lines.push(
+    "",
+    "---",
+    `🤖 Reviewed by GitHub Actions (\`ai-review.yml\` / mode: \`owner-comment\` / model: \`${review.model}\`)`
+  );
+  return lines.join("\n");
+}
+
 function formatEscalationMarkdown(violations) {
   return [
     "## 🛡️ 自動承認ガードレール発動（人間レビュー必須）",
@@ -591,10 +811,13 @@ async function main() {
   const files = await fetchPullRequestFiles(repo, opts.prNumber);
 
   const guardrail = evaluateGuardrails(pr, files, repo, opts);
-  console.log(`Guardrail result: eligible=${guardrail.eligible}, escalate=${guardrail.escalate} (${guardrail.reason})`);
+  console.log(
+    `Guardrail result: eligible=${guardrail.eligible}, mode=${guardrail.mode}, escalate=${guardrail.escalate} (${guardrail.reason})`
+  );
 
   if (!guardrail.eligible) {
     setGitHubOutput("eligible", "false");
+    setGitHubOutput("mode", guardrail.mode);
     setGitHubOutput("decision", "skip");
 
     if (guardrail.escalate && !opts.dryRun) {
@@ -610,10 +833,44 @@ async function main() {
     return;
   }
 
+  // Avoid duplicate reviews on the exact same head commit SHA (unless --dry-run).
+  if (!opts.dryRun) {
+    const alreadyReviewed = await hasAlreadyReviewedCommit(repo, opts.prNumber, pr.head.sha);
+    if (alreadyReviewed) {
+      console.log(`PR #${opts.prNumber} commit ${pr.head.sha} was already reviewed. Skipping.`);
+      setGitHubOutput("eligible", "false");
+      setGitHubOutput("mode", guardrail.mode);
+      setGitHubOutput("decision", "skip");
+      return;
+    }
+  }
+
   setGitHubOutput("eligible", "true");
+  setGitHubOutput("mode", guardrail.mode);
 
   if (opts.checkOnly) {
-    console.log("Pre-check passed; eligible for Vertex AI review.");
+    console.log(`Pre-check passed; eligible for Vertex AI review (mode=${guardrail.mode}).`);
+    return;
+  }
+
+  if (guardrail.mode === "owner_comment") {
+    console.log(
+      `Running comment-only owner PR review via Vertex AI (${process.env.GEMINI_MODEL || DEFAULT_GEMINI_MODEL})...`
+    );
+    const review = await runOwnerPrReview(pr, files);
+    const reviewMarkdown = formatOwnerReviewMarkdown(review, opts);
+
+    console.log("\n" + reviewMarkdown + "\n");
+    appendStepSummary(reviewMarkdown);
+
+    if (opts.dryRun) {
+      setGitHubOutput("decision", "comment_dry_run");
+      return;
+    }
+
+    await submitPrReview(repo, opts.prNumber, pr.head.sha, "COMMENT", reviewMarkdown);
+    setGitHubOutput("decision", "comment");
+    console.log(`Posted comment-only review on owner PR #${opts.prNumber}.`);
     return;
   }
 

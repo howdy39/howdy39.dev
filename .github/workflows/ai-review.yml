@@ -89,6 +89,7 @@ jobs:
           DRY_RUN: ${{ inputs.dry_run }}
           IGNORE_AUTHOR: ${{ inputs.ignore_author }}
           ALLOWED_PR_AUTHOR: howdy39-dev-bot[bot]
+          OWNER_PR_AUTHOR: howdy39
         run: |
           ARGS=(--pr "$PR_NUMBER" --check-only)
           if [ "$DRY_RUN" = "true" ]; then
@@ -122,6 +123,7 @@ jobs:
           DRY_RUN: ${{ inputs.dry_run }}
           IGNORE_AUTHOR: ${{ inputs.ignore_author }}
           ALLOWED_PR_AUTHOR: howdy39-dev-bot[bot]
+          OWNER_PR_AUTHOR: howdy39
         run: |
           ARGS=(--pr "$PR_NUMBER")
           if [ "$DRY_RUN" = "true" ]; then
@@ -140,10 +142,10 @@ jobs:
         run: |
           HEAD_REF=$(gh pr view "$PR_NUMBER" --json headRefName --jq .headRefName)
           # Use --auto when checks (e.g. Mintlify) are still pending; fall back to direct merge if already clean.
-          if gh pr merge "$PR_NUMBER" --auto --merge; then
-            echo "Enabled auto-merge for PR #$PR_NUMBER."
-          else
-            gh pr merge "$PR_NUMBER" --merge
-            # Delete remote head branch via API (works even with persist-credentials: false).
+          gh pr merge "$PR_NUMBER" --auto --merge || gh pr merge "$PR_NUMBER" --merge
+          # Modern `gh pr merge --auto` merges immediately when checks are already green,
+          # so check the resulting PR state and delete the remote head branch if merged.
+          STATE=$(gh pr view "$PR_NUMBER" --json state --jq .state)
+          if [ "$STATE" = "MERGED" ]; then
             gh api -X DELETE "repos/${GITHUB_REPOSITORY}/git/refs/heads/${HEAD_REF}" || true
           fi
